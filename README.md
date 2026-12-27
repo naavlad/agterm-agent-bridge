@@ -64,3 +64,35 @@ python3 "$bridge" ask --mode split "Explain the current diff"
   verification with a paired agterm session and a configured OpenCode model.
 
 Inspired by [agterm's two-agent mailbox chat](https://github.com/umputun/agterm/tree/master/cookbook/two-agent-mailbox-chat).
+
+## Worker controls (protocol v2)
+
+Start a new pane after upgrading from v1. Old workers cannot process v2
+requests. The bridge never closes existing sessions automatically.
+
+```sh
+opencode models
+python3 "$bridge" ask --name Review --fresh --model provider/model --agent plan "Review the diff"
+python3 "$bridge" list
+python3 "$bridge" ask --name Review "Explain the first finding"
+python3 "$bridge" ask --mode split --fresh "Start an unrelated task"
+```
+
+Replace the example model with an installed ID. Supported variants use
+`provider/model#variant`. Options persist for follow-ups. Changing them requires
+`--fresh`, which starts without the old session ID or options. Repeat desired
+options on a fresh task. A failed run keeps the prior mapping. Inspect the
+worker before retrying. Fresh context does not isolate files or permissions.
+
+The answer goes to stdout. Stderr reports the session and observed model and
+agent from the latest assistant message in a sanitized OpenCode export.
+Missing values are null. A known provider/model or agent mismatch returns an
+error after execution. A missing variant does not confirm the requested effort.
+Check identity before accepting results. This is post-run reporting, not a
+pre-execution guarantee.
+
+`list [--session ID]` reports local v2 workers for the primary pane, including
+busy workers. Workers use locked metadata files under
+`~/.cache/agterm-agent-bridge` on a shared local POSIX filesystem. They store
+addresses, directory, status, session and selection metadata only. Unlocked
+files left by interrupted processes are ignored. One caller per worker.

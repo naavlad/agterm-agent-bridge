@@ -1,5 +1,6 @@
 import json
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -63,11 +64,11 @@ class BridgeTests(unittest.TestCase):
 
         ctl.side_effect = control
         receive.side_effect = [("ready", "", str(bridge.Path.cwd())),
-                               ("reply", "", "ok")] * 2
+                               ("reply", "", json.dumps(dict(answer="ok", actual_model=None, actual_agent=None)))] * 2
         for prompt in ("first", "second"):
             bridge.ask("s", prompt, 1)
             self.assertEqual(send.call_args.args[:3], ("s:a", "c:b", "task"))
-            self.assertEqual(send.call_args.args[-1], prompt)
+            self.assertEqual(json.loads(send.call_args.args[-1])["prompt"], prompt)
         self.assertEqual(rows.count(child), 1)
 
     @patch("bridge.ctl")
@@ -77,3 +78,57 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
             bridge.companion(rows, "s", "s:left", "Review")
         ctl.assert_not_called()
+
+    @patch("bridge.subprocess.run")
+    def test_explicit_controls(self, run):
+        event = dict(sessionID="ses_new", type="text", text="done")
+        run.return_value = subprocess.CompletedProcess([], 0, json.dumps(event))
+        bridge.run_task("--fresh", None, "vendor/model#high", "plan")
+        self.assertEqual(run.call_args.args[0][4:],
+                         ["--model", "vendor/model#high", "--agent", "plan", "--", "--fresh"])
+
+    @patch("bridge.subprocess.check_output")
+    def test_export_is_sanitized_and_uses_latest_assistant(self, export):
+        event = dict(type="assistant", model=dict(providerID="p", id="m"), agent="build")
+        export.return_value = json.dumps(dict(messages=[event, dict(type="idle")]))
+        self.assertEqual(bridge.reported_identity("ses_one"), ("p/m", "build"))
+        self.assertIn("--sanitize", export.call_args.args[0])
+        export.return_value = json.dumps(dict(messages=[event, dict(type="user")]))
+        self.assertEqual(bridge.reported_identity("ses_one"), (None, None))
+
+    def test_switch_requires_fresh(self):
+        state = dict(model="p/m", agent="plan", session="ses_one")
+        self.assertEqual(bridge.options_for(state, dict(fresh=False)),
+                         dict(model="p/m", agent="plan"))
+        with self.assertRaises(ValueError):
+            bridge.options_for(state, dict(fresh=False, model="p/other"))
+        self.assertEqual(bridge.options_for(state, dict(fresh=True, agent="build")),
+                         dict(model=None, agent="build"))
+
+    @patch("bridge.sessions")
+    @patch("bridge.Path.home")
+    def test_live_worker_list_and_fresh_session(self, home, sessions):
+        sessions.return_value = {"s": dict(surfaces=[dict(kind="left", paneID="a"),
+                                                     dict(kind="right", paneID="b")])}
+        snapshots = []
+
+        def incoming(*args):
+            snapshots.append(list(bridge.workers("s")))
+            if len(snapshots) == 4:
+                raise KeyboardInterrupt
+            return "task", "id", json.dumps(dict(prompt="hi", fresh=len(snapshots) == 3))
+
+        def run(prompt, previous, **kwargs):
+            self.assertEqual(list(bridge.workers("s"))[0]["status"], "busy")
+            return ("ses_new" if len(snapshots) == 3 else "ses_old"), "ok"
+
+        with tempfile.TemporaryDirectory() as directory:
+            home.return_value = bridge.Path(directory)
+            with patch("bridge.receive", side_effect=incoming), patch("bridge.send"), \
+                    patch("bridge.reported_identity", return_value=("p/m", "build")), \
+                    patch("bridge.run_task", side_effect=run) as task:
+                with self.assertRaises(KeyboardInterrupt):
+                    bridge.worker("s:b", "s:a")
+            self.assertEqual([c.args[1] for c in task.call_args_list], [None, "ses_old", None])
+            self.assertEqual(snapshots[-1][0]["session"], "ses_new")
+            self.assertEqual(list(bridge.workers("s")), [])

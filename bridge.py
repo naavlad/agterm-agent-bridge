@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Synchronous Codex to OpenCode bridge for agterm companions and splits."""
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import subprocess
 import sys
 import time
 
-PREFIX = "agterm-opencode-v1 "
+PREFIX = "agterm-opencode-v2 "
 LIMIT = 65536
 
 
@@ -56,8 +59,12 @@ def receive(dst, src, kinds, token=None, timeout=None):
     raise TimeoutError("No matching reply. Task may still be running. Check the worker pane.")
 
 
-def run_task(prompt, session):
+def run_task(prompt, session, model=None, agent=None):
     cmd = ["opencode", "run", "--format", "json"]
+    if model:
+        cmd.extend(["--model", model])
+    if agent:
+        cmd.extend(["--agent", agent])
     if session:
         cmd.extend(["--session", session])
     proc = subprocess.run(cmd + ["--", prompt], stdin=subprocess.DEVNULL,
@@ -83,27 +90,112 @@ def run_task(prompt, session):
     return session, "\n".join(parts)
 
 
+def reported_identity(session):
+    """Read only the last assistant identity. Never persist the export."""
+    try:
+        raw = subprocess.check_output(
+            ["opencode", "session", "export", "--sanitize", session],
+            stderr=subprocess.DEVNULL, text=True, timeout=15)
+        for event in reversed(json.loads(raw)["messages"]):
+            if event["type"] == "user":
+                break
+            if event["type"] == "assistant":
+                model = event["model"]
+                name = model["providerID"] + "/" + model["id"]
+                if model.get("variant"):
+                    name += "#" + model["variant"]
+                return name, event.get("agent")
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
+    return None, None
+
+
+def state_path(address):
+    # Derive the path from the pane address, never from a user-facing name.
+    root = Path.home() / ".cache" / "agterm-agent-bridge"
+    return root / hashlib.sha256(address.encode()).hexdigest()
+
+
+def workers(parent):
+    rows = sessions()
+    sender = parent + ":" + surfaces(rows[parent])["left"]
+    for sid, row in rows.items():
+        if sid != parent and row.get("parent") != parent:
+            continue
+        pane = surfaces(row).get("right" if sid == parent else "left")
+        if not pane:
+            continue
+        address = sid + ":" + pane
+        try:
+            with state_path(address).open() as stream:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    data = json.load(stream)
+                    if data.get("peer") == sender:
+                        yield dict(data, address=address, name=row.get("name"),
+                                   mode="split" if sid == parent else "companion")
+        except FileNotFoundError:
+            continue
+
+
+def publish(path, state):
+    # Keep a lock on the published inode. A crashed worker leaves no live lock.
+    temp = path.with_suffix("." + secrets.token_hex(8))
+    stream = temp.open("x+")
+    fcntl.flock(stream, fcntl.LOCK_EX)
+    json.dump(state, stream)
+    stream.flush()
+    temp.replace(path)
+    return stream
+
+
+def options_for(state, request):
+    fresh = request["fresh"]
+    options = {}
+    for key in ("model", "agent"):
+        previous = state.get(key)
+        value = request.get(key)
+        if not fresh and state.get("session") and value and value != previous:
+            raise ValueError(f"Changing {key} requires --fresh")
+        options[key] = value if fresh else value or previous
+    return options
+
+
 def worker(me, peer):
-    session = None
+    path = state_path(me)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state = dict(peer=peer, directory=str(Path.cwd()), status="idle", session=None)
+    lock = publish(path, state)
     print("OpenCode ready in", Path.cwd(), flush=True)
-    while True:
-        kind, token, prompt = receive(me, peer, {"ping", "task"})
-        if kind == "ping":
-            send(me, peer, "ready", token, str(Path.cwd()))
-            continue
-        print("Task:", prompt, flush=True)
-        try:
-            session, answer = run_task(prompt, session)
-        except (OSError, ValueError, RuntimeError) as exc:
-            send(me, peer, "error", token, str(exc)[:4000])
-            if not session:
-                raise
-            continue
-        print(f"OpenCode [{session}]\n{answer}", flush=True)
-        try:
-            send(me, peer, "reply", token, answer)
-        except ValueError:
-            send(me, peer, "error", token, "Reply exceeds 64 KiB. See the worker pane.")
+    try:
+        while True:
+            kind, token, body = receive(me, peer, {"ping", "task"})
+            if kind == "ping":
+                send(me, peer, "ready", token, state["directory"])
+                continue
+            try:
+                request = json.loads(body)
+                options = options_for(state, request)
+                prompt = request["prompt"]
+                print("Task:", prompt, flush=True)
+                previous = None if request["fresh"] else state["session"]
+                lock = publish(path, dict(state, status="busy", pending=options))
+                session, answer = run_task(prompt, previous, **options)
+                actual, agent = reported_identity(session)
+                state.update(options, session=session, actual_model=actual, actual_agent=agent)
+                print(f"OpenCode [{session}] {actual or 'unknown'} {agent or ''}\n{answer}",
+                      flush=True)
+                send(me, peer, "reply", token, json.dumps(
+                    dict(session=session, actual_model=actual, actual_agent=agent,
+                         answer=answer), ensure_ascii=False))
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                send(me, peer, "error", token, str(exc)[:4000])
+            finally:
+                lock = publish(path, state)
+    finally:
+        lock.close()
+        path.unlink(missing_ok=True)
 
 
 def companion(rows, session, me, name):
@@ -150,7 +242,8 @@ def split(session, left, panes):
     return session + ":" + panes["right"]
 
 
-def ask(session, prompt, timeout, mode="companion", name="OpenCode"):
+def ask(session, prompt, timeout, mode="companion", name="OpenCode",
+        model=None, agent=None, fresh=False):
     rows = sessions()
     panes = surfaces(rows[session])
     left = panes["left"]
@@ -166,11 +259,19 @@ def ask(session, prompt, timeout, mode="companion", name="OpenCode"):
     _, _, directory = receive(me, peer, {"ready"}, token, 15)
     if directory != str(Path.cwd()):
         raise RuntimeError(f"Worker is in another directory: {directory}")
-    send(me, peer, "task", token, prompt)
+    request = dict(prompt=prompt, model=model, agent=agent, fresh=fresh)
+    send(me, peer, "task", token, json.dumps(request, ensure_ascii=False))
     kind, _, result = receive(me, peer, {"reply", "error"}, token, timeout)
     if kind == "error":
         raise RuntimeError(result)
-    print(result)
+    reply = json.loads(result)
+    print(json.dumps({k: v for k, v in reply.items() if k != "answer"}), file=sys.stderr)
+    print(reply["answer"])
+    actual = reply["actual_model"]
+    if model and actual and model.split("#")[0] != actual.split("#")[0]:
+        raise RuntimeError("OpenCode reported a different model")
+    if agent and reply["actual_agent"] and agent != reply["actual_agent"]:
+        raise RuntimeError("OpenCode reported a different agent")
 
 
 def main():
@@ -182,12 +283,20 @@ def main():
     client.add_argument("--timeout", type=int, default=900)
     client.add_argument("--mode", choices=("companion", "split"), default="companion")
     client.add_argument("--name", help="companion name (default: OpenCode)")
+    client.add_argument("--model", help="provider/model or provider/model#variant")
+    client.add_argument("--agent", help="OpenCode agent")
+    client.add_argument("--fresh", action="store_true", help="start a clean conversation")
+    commands.add_parser("list").add_argument("--session", default=os.getenv("AGTERM_SESSION_ID"))
     commands.add_parser("companion-worker").add_argument("peer")
     server = commands.add_parser("worker")
     for field in ("session", "left", "right", "directory"):
         server.add_argument(field)
     args = parser.parse_args()
-    if args.action == "companion-worker":
+    if args.action == "list":
+        if not args.session:
+            parser.error("Provide an agterm session ID")
+        print(json.dumps(list(workers(args.session)), ensure_ascii=False, indent=2))
+    elif args.action == "companion-worker":
         worker(os.environ["AGTERM_SESSION_ID"] + ":" + os.environ["AGTERM_PANE_ID"],
                args.peer)
     elif args.action == "worker":
@@ -201,7 +310,12 @@ def main():
             parser.error("Empty task")
         if args.name is not None and (args.mode == "split" or not args.name.strip()):
             parser.error("--name requires a nonempty companion name in companion mode")
-        ask(args.session, prompt, args.timeout, args.mode, args.name or "OpenCode")
+        if args.model is not None and not re.fullmatch(r"[^/\s#-][^/\s#]*/[^#\s]+(?:#[^#\s]+)?", args.model):
+            parser.error("Expected provider/model or provider/model#variant")
+        if args.agent is not None and (not args.agent.strip() or args.agent.startswith("-")):
+            parser.error("Invalid agent")
+        ask(args.session, prompt, args.timeout, args.mode, args.name or "OpenCode",
+            args.model, args.agent, args.fresh)
 
 
 if __name__ == "__main__":
