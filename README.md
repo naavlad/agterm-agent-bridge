@@ -1,6 +1,6 @@
 # agterm-agent-bridge
 
-Delegate a task from the primary agterm pane to OpenCode in a dedicated split.
+Delegate a task from the primary agterm pane to OpenCode in a companion session or split.
 Each call waits for a text answer on stdout. The worker remembers the OpenCode
 session ID and passes it to subsequent runs. No daemon configuration or hooks
 are required.
@@ -9,7 +9,7 @@ are required.
 
 Use Python 3.9+, agterm with pane mailboxes, and an authenticated OpenCode CLI
 with JSON output. Both panes must share a host, filesystem and agterm socket.
-Start in an unsplit session with a normal POSIX shell as the split default.
+Start in a top-level session. Split mode needs a normal POSIX shell.
 Run from the target project directory with access to the agterm control socket.
 
 ```sh
@@ -26,9 +26,26 @@ the task or keep them in the target project's AGENTS.md. OpenCode uses its own
 permissions and credentials. It does not inherit the caller's sandbox.
 Use trusted tasks and trusted local processes only.
 
+## Modes
+
+The default `--mode companion` opens OpenCode under the parent in the sidebar
+without moving focus. Expand the parent if folded. Select the child to see its
+output. Use `--name Review` to create a separate conversation. Repeat the same
+name for follow-ups. Names must be unique under the parent. Renaming a child
+changes how it is found. An unrelated matching session only receives a probe.
+
+Use `--mode split` on every call for side-by-side output. The split and each
+companion have independent histories and stay open between calls.
+
+```sh
+python3 "$bridge" ask --name Review "Review the current diff"
+python3 "$bridge" ask --name Review "Rank those findings"
+python3 "$bridge" ask --mode split "Explain the current diff"
+```
+
 ## Lifecycle and limitations
 
-- The first call types a shell-quoted worker launch command into a new split.
+- Split mode types a shell-quoted worker launch command into a new split.
   Keep the session layout unchanged during startup. Existing splits receive
   only a mailbox probe until the worker responds from the same directory.
 - Tasks and replies travel through agterm mailboxes. Only messages matching
@@ -39,10 +56,10 @@ Use trusted tasks and trusted local processes only.
   permission approvals. Interactive prompts are unsupported.
 - Use one caller and one task at a time. Startup waits 15 seconds. The reply
   timeout defaults to 900 seconds and can be changed with `ask --timeout N`.
-  Timeout does not cancel the task. Inspect the split before retrying.
-- Close the dedicated split when finished. The session mapping lives in worker
+  Timeout does not cancel the task. Inspect the worker pane before retrying.
+- Close the dedicated worker pane when finished. The session mapping lives in worker
   memory. A fresh worker starts a fresh conversation. If the worker exits,
-  close its idle split before starting again.
+  close its idle pane before starting again.
 - The unit tests in `test_bridge.py` mock both CLIs. Live compatibility needs
   verification with a paired agterm session and a configured OpenCode model.
 
